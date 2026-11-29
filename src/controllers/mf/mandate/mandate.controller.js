@@ -438,6 +438,42 @@ export const getMandatesFromFp = async (req, res) => {
 /* ------------------------------------------------------------------ */
 /*  Internal — public response shape                                    */
 /* ------------------------------------------------------------------ */
+/* ================================================================
+ * ADMIN — GET /api/mf/admin/mandate/:fpMandateId
+ * Fetch live mandate status from FP by FP mandate ID (mand_xxx).
+ * Also returns the cached DB record if one exists.
+ * ================================================================ */
+export const adminGetMandate = async (req, res) => {
+  try {
+    const { fpMandateId } = req.params;
+
+    // Fetch live from FP
+    let fpData = null;
+    try {
+      fpData = await fetchFpMandate(fpMandateId);
+    } catch (e) {
+      return res.status(502).json({ success: false, message: `FP fetch failed: ${e.message}` });
+    }
+
+    // Update DB record if it exists
+    const record = await MfMandate.findOne({ fpMandateId });
+    if (record) {
+      await MfMandate.updateOne({ _id: record._id }, { $set: mandateFromFp(fpData) });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        fpLive:   fpData,
+        dbRecord: record ? mandatePublicResponse({ ...record.toObject(), ...mandateFromFp(fpData) }) : null,
+      },
+    });
+  } catch (err) {
+    console.error("❌ [ADMIN MANDATE] Get error:", err.message);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 const mandatePublicResponse = (m) => ({
   mandateId:             m._id,
   fpMandateId:           m.fpMandateId,
