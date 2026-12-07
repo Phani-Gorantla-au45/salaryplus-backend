@@ -913,11 +913,12 @@ const buildRedeemPlan = (requested, activeFunds, holdingsMap, instantMap, usedTo
 export const smartRedeem = async (req, res) => {
   try {
     const { uniqueId } = req.user;
-    const { amount } = req.body;
+    const { amount, isin: rawIsin, folio_number: targetFolio } = req.body;
     if (!amount || isNaN(Number(amount)) || Number(amount) <= 0) {
       return res.status(400).json({ success: false, message: "amount is required" });
     }
-    const requested = Number(amount);
+    const requested  = Number(amount);
+    const targetIsin = rawIsin ? rawIsin.trim().toUpperCase() : null;
 
     const basket = await MfSmartSavingV2.findOne({ isActive: true }).lean();
     if (!basket) return res.status(404).json({ success: false, message: "No active smart savings basket" });
@@ -934,11 +935,33 @@ export const smartRedeem = async (req, res) => {
       return res.status(400).json({ success: false, message: "No holdings found in smart savings funds." });
     }
 
+    // ── Scope to a specific fund+folio when the frontend requests per-fund withdrawal ──
+    let planFunds    = activeFunds;
+    let planHoldings = holdingsMap;
+
+    if (targetIsin) {
+      planFunds = activeFunds.filter((f) => f.isin === targetIsin);
+      if (!planFunds.length) {
+        return res.status(400).json({ success: false, message: `Fund ${targetIsin} not found in smart savings basket.` });
+      }
+      // If a specific folio was requested, narrow holdingsMap to that folio only
+      if (targetFolio && holdingsMap[targetIsin]) {
+        const h = holdingsMap[targetIsin];
+        const folioEntry = (h.folios ?? [h]).find((fo) => fo.folioNumber === targetFolio);
+        if (folioEntry) {
+          planHoldings = {
+            ...holdingsMap,
+            [targetIsin]: { ...folioEntry, folios: [folioEntry] },
+          };
+        }
+      }
+    }
+
     const [instantMap, usedTodayMap] = await Promise.all([
-      fetchInstantSummaries(fpStringId, activeFunds, holdingsMap, mfData?.phone?.number ?? null),
-      fetchInstantUsedToday(uniqueId, activeFunds.map((f) => f.isin)),
+      fetchInstantSummaries(fpStringId, planFunds, planHoldings, mfData?.phone?.number ?? null),
+      fetchInstantUsedToday(uniqueId, planFunds.map((f) => f.isin)),
     ]);
-    const { plan, covered } = buildRedeemPlan(requested, activeFunds, holdingsMap, instantMap, usedTodayMap);
+    const { plan, covered } = buildRedeemPlan(requested, planFunds, planHoldings, instantMap, usedTodayMap);
 
     if (!plan.length || covered === 0) {
       return res.status(400).json({ success: false, message: "Insufficient holdings to fulfill this withdrawal." });
