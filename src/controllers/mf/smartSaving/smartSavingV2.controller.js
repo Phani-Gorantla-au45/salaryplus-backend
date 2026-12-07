@@ -996,7 +996,7 @@ export const smartRedeem = async (req, res) => {
           ...(mode === "instant" && {
             redemption_mode: "instant",
             gateway:         instantRedemptionGateway(entry.isin),
-            consent:         { mobile: phone },
+            consent:         { mobile: phone, isd_code: isd ?? "91" },
           }),
         };
 
