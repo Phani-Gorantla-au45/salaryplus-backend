@@ -1,4 +1,5 @@
 import MfUserData from "../../../models/mf/mfUserData.model.js";
+import MfRedemption from "../../../models/mf/redemption/mfRedemption.model.js";
 import MfSchemePlan from "../../../models/mf/master/mfSchemePlan.model.js";
 import { fetchFpFolios } from "../../../utils/mf/folio.utils.js";
 import {
@@ -8,6 +9,7 @@ import {
   fetchFpRedemptions,
   fetchFpRedemptionListReport,
 } from "../../../utils/mf/reports/listReports.utils.js";
+import { fetchFpRedemption } from "../../../utils/mf/redemption/redemption.utils.js";
 
 /* ------------------------------------------------------------------ */
 /*  Internal — parse FP's {columns, rows} tabular shape into objects.  */
@@ -401,6 +403,54 @@ export const getRedemptionListReport = async (req, res) => {
     });
   } catch (err) {
     console.error("❌ [ADMIN REDEMPTION LIST REPORT] Error:", err.message);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/* ================================================================
+ * ADMIN — GET /api/mf/admin/reports/redemptions/:fpRedemptionId
+ * Fetch a single redemption live from FP and return alongside DB record.
+ * ================================================================ */
+export const getRedemptionById = async (req, res) => {
+  try {
+    const { fpRedemptionId } = req.params;
+
+    // Fetch live from FP
+    let fpData = null;
+    try {
+      fpData = await fetchFpRedemption(fpRedemptionId);
+    } catch (e) {
+      return res.status(502).json({ success: false, message: `FP fetch failed: ${e.message}` });
+    }
+
+    // DB record (if exists) — update fpState from live FP data
+    const dbRecord = await MfRedemption.findOne({ fpRedemptionId }).lean();
+    if (dbRecord) {
+      await MfRedemption.updateOne(
+        { fpRedemptionId },
+        { $set: { fpState: fpData?.state ?? fpData?.redemption_state ?? dbRecord.fpState } }
+      );
+    }
+
+    // Attach user info if DB record found
+    let user = null;
+    if (dbRecord?.uniqueId) {
+      user = await MfUserData.findOne(
+        { uniqueId: dbRecord.uniqueId },
+        { name: 1, "email.email": 1, "phone.number": 1, uniqueId: 1 }
+      ).lean();
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        fpLive:   fpData,
+        dbRecord: dbRecord ?? null,
+        user:     user    ?? null,
+      },
+    });
+  } catch (err) {
+    console.error("❌ [ADMIN REDEMPTION] Get error:", err.message);
     return res.status(500).json({ success: false, message: err.message });
   }
 };

@@ -1148,8 +1148,27 @@ export const confirmSmartRedeem = async (req, res) => {
           status:         "confirmed",
         });
       } catch (err) {
-        console.error(`[SS-V2 CONFIRM] Failed for ${record.fpRedemptionId}:`, err.message);
-        results.push({ redemptionId: record._id, fpRedemptionId: record.fpRedemptionId, status: "failed", error: err.message });
+        // ONDC instant redemptions receive consent at CREATE time (consent.mobile + isd_code
+        // in the create payload). FP rejects the PATCH with "already exists" — that is not a
+        // failure; the order is already consented and processing.
+        const alreadyConsented = /already exists/i.test(err.message);
+        if (alreadyConsented) {
+          await MfRedemption.updateOne({ _id: record._id }, {
+            $set: { otpVerified: true, consentGiven: true, consentAt: new Date(), otpCode: null },
+          });
+          results.push({
+            redemptionId:   record._id,
+            fpRedemptionId: record.fpRedemptionId,
+            isin:           record.isin,
+            amount:         record.amount,
+            redemptionMode: record.redemptionMode,
+            fpState:        record.fpState,
+            status:         "confirmed",
+          });
+        } else {
+          console.error(`[SS-V2 CONFIRM] Failed for ${record.fpRedemptionId}:`, err.message);
+          results.push({ redemptionId: record._id, fpRedemptionId: record.fpRedemptionId, status: "failed", error: err.message });
+        }
       }
     }
 
