@@ -993,7 +993,11 @@ export const smartRedeem = async (req, res) => {
           scheme:                entry.isin,
           amount,
           user_ip:               userIp,
-          ...(mode === "instant" && { redemption_mode: "instant", gateway: instantRedemptionGateway(entry.isin) }),
+          ...(mode === "instant" && {
+            redemption_mode: "instant",
+            gateway:         instantRedemptionGateway(entry.isin),
+            consent:         { mobile: phone },
+          }),
         };
 
         let fpData;
