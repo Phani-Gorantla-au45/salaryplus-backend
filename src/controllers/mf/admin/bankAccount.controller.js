@@ -233,6 +233,51 @@ export const adminUpdateBankAccount = async (req, res) => {
 /*  GET /api/mf/admin/bank-account?uniqueId=xxx                         */
 /*  Fetch the current bank account on file for a user (from FP).       */
 /* ------------------------------------------------------------------ */
+/* ================================================================
+ * ADMIN — GET /api/mf/admin/bank-account/preverification/:pvId
+ * Fetch live pre-verification status from Cybrilla by pvId.
+ * Also returns the user whose preVerificationId matches, if any.
+ * ================================================================ */
+export const adminGetPreVerification = async (req, res) => {
+  try {
+    const { pvId } = req.params;
+
+    // Fetch live from Cybrilla
+    let pvData = null;
+    try {
+      pvData = await fetchPreVerification(pvId);
+    } catch (e) {
+      return res.status(502).json({ success: false, message: `Cybrilla fetch failed: ${e.message}` });
+    }
+
+    // Find user linked to this pre-verification
+    const mfData = await MfUserData.findOne({ preVerificationId: pvId },
+      { uniqueId: 1, name: 1, "email.email": 1, "phone.number": 1, "bankAccount.verificationStatus": 1, "bankAccount.verificationReason": 1 }
+    ).lean();
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        pvId,
+        fpLive: pvData,
+        user: mfData ? {
+          uniqueId:           mfData.uniqueId,
+          name:               mfData.name,
+          email:              mfData.email?.email ?? null,
+          phone:              mfData.phone?.number ?? null,
+          bankVerification: {
+            status: mfData.bankAccount?.verificationStatus ?? null,
+            reason: mfData.bankAccount?.verificationReason ?? null,
+          },
+        } : null,
+      },
+    });
+  } catch (err) {
+    console.error("❌ [ADMIN PV GET] Error:", err.message);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 export const adminGetBankAccount = async (req, res) => {
   try {
     const { uniqueId } = req.query;
