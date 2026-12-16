@@ -989,70 +989,56 @@ export const smartRedeem = async (req, res) => {
 
         const gateway = mode === "instant" ? instantRedemptionGateway(entry.isin) : null;
 
-        // RTA instant redemptions require consent.otp at CREATE time — OTP is not available
-        // yet (user hasn't entered it). Defer the FP create call to confirmSmartRedeem.
-        const isRtaDeferred = mode === "instant" && gateway === "rta";
+        // For instant redemptions:
+        // - ONDC gateway: include consent (mobile + isd_code) at create time; OTP confirmed via PATCH.
+        // - RTA gateway:  do NOT include consent at create — FP will accept the order without it.
+        //                 OTP is provided later via PATCH (state=confirmed, consent with otp).
+        //                 This matches the individual portfolio redemption flow exactly.
+        const fpPayload = {
+          mf_investment_account: fpStringId,
+          folio_number:          entry.folioNumber,
+          scheme:                entry.isin,
+          amount,
+          user_ip:               userIp,
+          ...(mode === "instant" && {
+            redemption_mode: "instant",
+            gateway,
+            ...(gateway !== "rta" && { consent: { mobile: phone, isd_code: isd ?? "91" } }),
+          }),
+        };
 
-        let fpData = null;
-        if (!isRtaDeferred) {
-          const fpPayload = {
-            mf_investment_account: fpStringId,
-            folio_number:          entry.folioNumber,
-            scheme:                entry.isin,
-            amount,
-            user_ip:               userIp,
-            ...(mode === "instant" && {
-              redemption_mode: "instant",
-              gateway,
-              consent:         { mobile: phone, isd_code: isd ?? "91" },
-            }),
-          };
-          try {
-            fpData = await createFpRedemption(fpPayload);
-          } catch (err) {
-            console.error(
-              `[SS-V2 REDEEM] FP order FAILED user=${uniqueId} fund="${entry.fundName}" isin=${entry.isin} folio=${entry.folioNumber} ` +
-              `mode=${mode} amount=${amount} → FP ${err.fp?.httpStatus ?? "?"}: ${err.message}`
-            );
-            continue;
-          }
-        } else {
-          console.log(`[SS-V2 REDEEM] RTA deferred user=${uniqueId} isin=${entry.isin} folio=${entry.folioNumber} amount=${amount} — FP create will happen on OTP confirm`);
+        let fpData;
+        try {
+          fpData = await createFpRedemption(fpPayload);
+        } catch (err) {
+          console.error(
+            `[SS-V2 REDEEM] FP order FAILED user=${uniqueId} fund="${entry.fundName}" isin=${entry.isin} folio=${entry.folioNumber} ` +
+            `mode=${mode} amount=${amount} → FP ${err.fp?.httpStatus ?? "?"}: ${err.message}`
+          );
+          continue;
         }
 
         const record = await MfRedemption.findOneAndUpdate(
-          isRtaDeferred
-            ? { uniqueId, isin: entry.isin, folioNumber: entry.folioNumber, amount, fpRedemptionId: null, consentGiven: false }
-            : { fpRedemptionId: fpData.id },
+          { fpRedemptionId: fpData.id },
           {
             $set: {
               uniqueId,
-              fpRedemptionId:        fpData?.id ?? null,
-              fpOldId:               fpData?.old_id ?? null,
+              fpRedemptionId:        fpData.id,
+              fpOldId:               fpData.old_id ?? null,
               mfInvestmentAccountId: fpStringId,
-              folioNumber:           fpData?.folio_number ?? entry.folioNumber,
-              isin:                  fpData?.scheme ?? entry.isin,
+              folioNumber:           fpData.folio_number ?? entry.folioNumber,
+              isin:                  fpData.scheme ?? entry.isin,
               amount,
               units:                 null,
               redemptionMode:        mode,
               gateway,
-              fpState:               fpData?.state ?? (isRtaDeferred ? "pending_otp" : mode === "instant" ? "pending" : "under_review"),
+              fpState:               fpData.state ?? (mode === "instant" ? "pending" : "under_review"),
               otpCode:               sharedOtp,
               otpExpiresAt:          sharedExpiry,
               otpVerified:           false,
               consentGiven:          false,
-              rawResponse:           fpData ?? null,
+              rawResponse:           fpData,
               tags:                  ["smart_saving_v2"],
-              // Store enough info to recreate the FP order at confirm time
-              ...(isRtaDeferred && {
-                _rtaCreatePayload: {
-                  mf_investment_account: fpStringId,
-                  folio_number:          entry.folioNumber,
-                  scheme:                entry.isin,
-                  amount,
-                  user_ip:               userIp,
-                },
-              }),
             },
           },
           { upsert: true, new: true }
@@ -1145,53 +1131,6 @@ export const confirmSmartRedeem = async (req, res) => {
 
       const gateway = record.gateway ?? (record.redemptionMode === "instant" ? "rta" : null);
 
-      // ── RTA deferred: FP order was not created yet — create it now with OTP in consent ──
-      if (!record.fpRedemptionId && gateway === "rta") {
-        try {
-          const createPayload = record._rtaCreatePayload ?? {
-            mf_investment_account: record.mfInvestmentAccountId,
-            folio_number:          record.folioNumber,
-            scheme:                record.isin,
-            amount:                record.amount,
-            user_ip:               "127.0.0.1",
-          };
-          const fpPayload = {
-            ...createPayload,
-            redemption_mode: "instant",
-            gateway:         "rta",
-            consent:         { mobile: phone, isd_code: isd ?? "91", otp },
-          };
-          console.log(`[SS-V2 CONFIRM] RTA deferred create for ${record.isin} folio=${record.folioNumber} amount=${record.amount}`);
-          const fpData = await createFpRedemption(fpPayload);
-          await MfRedemption.updateOne({ _id: record._id }, {
-            $set: {
-              fpRedemptionId: fpData.id,
-              fpOldId:        fpData.old_id ?? null,
-              fpState:        fpData.state ?? "confirmed",
-              otpVerified:    true,
-              consentGiven:   true,
-              consentAt:      new Date(),
-              otpCode:        null,
-              rawResponse:    fpData,
-            },
-          });
-          results.push({
-            redemptionId:   record._id,
-            fpRedemptionId: fpData.id,
-            isin:           record.isin,
-            amount:         record.amount,
-            redemptionMode: record.redemptionMode,
-            fpState:        fpData.state ?? "confirmed",
-            status:         "confirmed",
-          });
-        } catch (err) {
-          console.error(`[SS-V2 CONFIRM] RTA deferred create FAILED isin=${record.isin}:`, err.message);
-          results.push({ redemptionId: record._id, status: "failed", error: err.message });
-        }
-        continue;
-      }
-
-      // ── Standard flow: PATCH existing FP order with consent ──
       try {
         // RTA instant: mobile + OTP only (email auth not supported). ONDC instant / normal: email + mobile.
         // Older instant records without a gateway were created on RTA.
