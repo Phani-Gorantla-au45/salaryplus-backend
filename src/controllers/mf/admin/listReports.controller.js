@@ -9,7 +9,7 @@ import {
   fetchFpRedemptions,
   fetchFpRedemptionListReport,
 } from "../../../utils/mf/reports/listReports.utils.js";
-import { fetchFpRedemption } from "../../../utils/mf/redemption/redemption.utils.js";
+import { fetchFpRedemption, patchFpRedemption } from "../../../utils/mf/redemption/redemption.utils.js";
 
 /* ------------------------------------------------------------------ */
 /*  Internal — parse FP's {columns, rows} tabular shape into objects.  */
@@ -451,6 +451,53 @@ export const getRedemptionById = async (req, res) => {
     });
   } catch (err) {
     console.error("❌ [ADMIN REDEMPTION] Get error:", err.message);
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/* ------------------------------------------------------------------ */
+/*  Admin: force-confirm a stuck instant redemption (OTP-in-create).  */
+/*  POST /api/mf/admin/reports/redemptions/:fpRedemptionId/confirm     */
+/* ------------------------------------------------------------------ */
+export const adminForceConfirmRedemption = async (req, res) => {
+  try {
+    const { fpRedemptionId } = req.params;
+
+    const dbRecord = await MfRedemption.findOne({ fpRedemptionId });
+    if (!dbRecord) {
+      return res.status(404).json({ success: false, message: "Redemption not found in DB" });
+    }
+
+    // Fetch live FP state to verify it's actually pending
+    let fpLive;
+    try {
+      fpLive = await fetchFpRedemption(fpRedemptionId);
+    } catch (e) {
+      return res.status(502).json({ success: false, message: `FP fetch failed: ${e.message}` });
+    }
+
+    if (fpLive.state !== "pending") {
+      return res.status(400).json({
+        success: false,
+        message: `Order is in state '${fpLive.state}', not 'pending'. Cannot force-confirm.`,
+        fpState: fpLive.state,
+      });
+    }
+
+    const fpData = await patchFpRedemption({ id: fpRedemptionId, state: "confirmed" });
+    await MfRedemption.updateOne(
+      { fpRedemptionId },
+      { $set: { fpState: fpData.state ?? "confirmed", consentGiven: true } }
+    );
+
+    console.log(`[ADMIN] ✅ Force-confirmed ${fpRedemptionId} → state=${fpData.state}`);
+    return res.status(200).json({
+      success: true,
+      message: `Redemption confirmed. FP state: ${fpData.state}`,
+      data: { fpRedemptionId, fpState: fpData.state },
+    });
+  } catch (err) {
+    console.error("❌ [ADMIN REDEMPTION] Force-confirm error:", err.message);
     return res.status(500).json({ success: false, message: err.message });
   }
 };

@@ -1,8 +1,10 @@
 import MfRedemption from "../../../../models/mf/redemption/mfRedemption.model.js";
+import { patchFpRedemption, requiresOtpInCreate } from "../../redemption/redemption.utils.js";
 import { resolveUserEmail, resolveUserName, sendRedemptionSuccessEmail } from "../notification.utils.js";
 
 const EVENT_TO_STATE = {
   "mf_redemption.created":    "created",
+  "mf_redemption.pending":    "pending",
   "mf_redemption.confirmed":  "confirmed",
   "mf_redemption.submitted":  "submitted",
   "mf_redemption.successful": "successful",
@@ -28,6 +30,28 @@ export const handleMfRedemptionEvent = async (eventType, fpObject) => {
 
   if (!redemption) {
     console.warn(`[REDEMPTION HANDLER] MfRedemption not found for id: ${fpRedemptionId}`);
+    return;
+  }
+
+  // UTI/Axis/Nippon: OTP is in CREATE, but PATCH to confirmed must wait until state=pending.
+  // Auto-confirm when FP signals the order is pending and consent was already given at create time.
+  if (
+    eventType === "mf_redemption.pending" &&
+    redemption.redemptionMode === "instant" &&
+    redemption.consentGiven &&
+    requiresOtpInCreate(redemption.isin)
+  ) {
+    console.log(`[REDEMPTION HANDLER] ⚡ Auto-confirming OTP-in-create order ${fpRedemptionId} isin=${redemption.isin}`);
+    try {
+      const fpData = await patchFpRedemption({ id: fpRedemptionId, state: "confirmed" });
+      await MfRedemption.updateOne(
+        { fpRedemptionId },
+        { $set: { fpState: fpData.state ?? "confirmed" } }
+      );
+      console.log(`[REDEMPTION HANDLER] ✅ Auto-confirmed ${fpRedemptionId} → state=${fpData.state}`);
+    } catch (err) {
+      console.error(`[REDEMPTION HANDLER] ❌ Auto-confirm PATCH failed for ${fpRedemptionId}:`, err.message);
+    }
     return;
   }
 
