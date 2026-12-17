@@ -1173,13 +1173,24 @@ export const confirmSmartRedeem = async (req, res) => {
             consent: { mobile: phone, isd_code: isd ?? "91", otp },
           };
           console.log(`[SS-V2 CONFIRM] ⚡ OTP-in-create for isin=${record.isin} folio=${record.folioNumber} amount=${record.amount} gateway=${base.gateway}`);
-          const fpData = await createFpRedemption(fpPayload);
-          console.log(`[SS-V2 CONFIRM] ✅ FP created id=${fpData.id} state=${fpData.state}`);
+          const fpCreated = await createFpRedemption(fpPayload);
+          console.log(`[SS-V2 CONFIRM] ✅ FP created id=${fpCreated.id} state=${fpCreated.state}`);
+
+          // OTP was in CREATE; still need PATCH to state=confirmed (no consent in PATCH — already given)
+          let fpData = fpCreated;
+          try {
+            fpData = await patchFpRedemption({ id: fpCreated.id, state: "confirmed" });
+            console.log(`[SS-V2 CONFIRM] ✅ FP confirmed id=${fpData.id} state=${fpData.state}`);
+          } catch (patchErr) {
+            // Some ONDC gateways auto-confirm after OTP-in-create; ignore if already confirmed
+            console.warn(`[SS-V2 CONFIRM] PATCH after OTP-in-create: ${patchErr.message} (order may already be processing)`);
+          }
+
           await MfRedemption.updateOne({ _id: record._id }, {
             $set: {
-              fpRedemptionId: fpData.id,
-              fpOldId:        fpData.old_id ?? null,
-              fpState:        fpData.state ?? "pending",
+              fpRedemptionId: fpCreated.id,
+              fpOldId:        fpCreated.old_id ?? null,
+              fpState:        fpData.state ?? fpCreated.state ?? "pending",
               otpVerified:    true,
               consentGiven:   true,
               consentAt:      new Date(),
@@ -1189,11 +1200,11 @@ export const confirmSmartRedeem = async (req, res) => {
           });
           results.push({
             redemptionId:   record._id,
-            fpRedemptionId: fpData.id,
+            fpRedemptionId: fpCreated.id,
             isin:           record.isin,
             amount:         record.amount,
             redemptionMode: record.redemptionMode,
-            fpState:        fpData.state ?? "pending",
+            fpState:        fpData.state ?? fpCreated.state ?? "pending",
             status:         "confirmed",
           });
         } catch (err) {

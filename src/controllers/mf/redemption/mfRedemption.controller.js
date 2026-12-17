@@ -248,13 +248,23 @@ export const confirmRedemption = async (req, res) => {
       if (record.amount) base.amount = record.amount;
       if (record.units)  base.units  = record.units;
       const fpPayload = { ...base, consent: { mobile: phone, isd_code: isd, otp } };
-      const fpData = await createFpRedemption(fpPayload);
-      console.log(`  [3/4] ✅ FP created id=${fpData.id} state=${fpData.state}`);
+      const fpCreated = await createFpRedemption(fpPayload);
+      console.log(`  [3/4] ✅ FP created id=${fpCreated.id} state=${fpCreated.state}`);
+
+      // OTP was in CREATE; still need PATCH to state=confirmed (no consent in PATCH)
+      let fpData = fpCreated;
+      try {
+        fpData = await patchFpRedemption({ id: fpCreated.id, state: "confirmed" });
+        console.log(`  [3/4] ✅ FP confirmed id=${fpData.id} state=${fpData.state}`);
+      } catch (patchErr) {
+        console.warn(`  [3/4] PATCH after OTP-in-create: ${patchErr.message} (may already be processing)`);
+      }
+
       await MfRedemption.updateOne({ _id: record._id }, {
         $set: {
-          fpRedemptionId: fpData.id,
-          fpOldId:        fpData.old_id ?? null,
-          fpState:        fpData.state ?? "pending",
+          fpRedemptionId: fpCreated.id,
+          fpOldId:        fpCreated.old_id ?? null,
+          fpState:        fpData.state ?? fpCreated.state ?? "pending",
           otpVerified:    true,
           consentGiven:   true,
           consentAt:      new Date(),
@@ -267,11 +277,11 @@ export const confirmRedemption = async (req, res) => {
         message: "Instant redemption confirmed.",
         data: {
           redemptionId:   record._id,
-          fpRedemptionId: fpData.id,
+          fpRedemptionId: fpCreated.id,
           isin:           record.isin,
           amount:         record.amount,
           redemptionMode: record.redemptionMode,
-          fpState:        fpData.state ?? "pending",
+          fpState:        fpData.state ?? fpCreated.state ?? "pending",
         },
       });
     }
