@@ -35,22 +35,37 @@ const fpErrorMessage = (data) =>
   null;
 
 /**
- * Gateway for an instant redemption. Only these ISINs go via the RTA gateway;
- * every other fund (Smart Savings basket or individual) goes via ONDC.
+ * Gateway for an instant redemption. Only Aditya Birla goes via RTA;
+ * every other fund goes via ONDC.
  */
-const RTA_INSTANT_ISINS = new Set(["INF209K01RU9"]);
+const RTA_INSTANT_ISINS = new Set(["INF209K01RU9"]); // Aditya Birla Sun Life Liquid
 export const instantRedemptionGateway = (isin) =>
   RTA_INSTANT_ISINS.has(String(isin ?? "").toUpperCase().trim()) ? "rta" : "ondc";
 
 /**
- * Consent payload for confirming a redemption. The RTA gateway validates the
- * raw OTP itself (mobile + otp only); ONDC and normal redemptions take the
- * standard email + mobile consent.
+ * ISINs where FP requires the OTP to be included in the CREATE request itself.
+ * FP documentation: UTI, Axis, and Nippon AMC instant redemptions require
+ * consent (with OTP) at create time — a subsequent PATCH for consent is NOT supported.
+ * Authentication must be via Mobile-OTP only (email OTP not supported).
+ */
+export const OTP_IN_CREATE_ISINS = new Set([
+  "INF789F1AF85", // UTI Liquid Cash Fund
+  "INF846K01412", // Axis Liquid Fund
+  "INF204K01UN9", // Nippon India Liquid Fund
+]);
+export const requiresOtpInCreate = (isin) =>
+  OTP_IN_CREATE_ISINS.has(String(isin ?? "").toUpperCase().trim());
+
+/**
+ * Consent payload for confirming a redemption.
+ * - RTA gateway (Aditya Birla): mobile + isd_code + otp (no email, otp in PATCH)
+ * - ONDC OTP-in-create (UTI/Axis/Nippon): mobile + isd_code + otp (otp in CREATE, not PATCH)
+ * - ONDC standard: email + mobile + isd_code (otp not needed)
  */
 export const redemptionConsent = ({ gateway, email, isd, phone, otp }) =>
   gateway === "rta"
-    ? { isd_code: isd, mobile: phone, otp }
-    : { email, isd_code: isd, mobile: phone };
+    ? { isd_code: isd ?? "91", mobile: phone, otp }
+    : { email, isd_code: isd ?? "91", mobile: phone };
 
 export const createFpRedemption = async (payload) => {
   if (SEND_ARN_ON_INSTANT() && payload?.redemption_mode === "instant" && !payload.arn_code) {

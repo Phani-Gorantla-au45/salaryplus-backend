@@ -7,6 +7,8 @@ import {
   fetchFpRedemption,
   fetchFpRedemptionSummary,
   instantRedemptionGateway,
+  requiresOtpInCreate,
+  redemptionConsent,
 } from "../../../utils/mf/redemption/redemption.utils.js";
 import {
   generateOtp,
@@ -77,21 +79,22 @@ export const createRedemption = async (req, res) => {
       scheme:                isin.toUpperCase().trim(),
       user_ip:               user_ip || resolvedIp,
     };
-    if (amount)                       fpPayload.amount           = Number(amount);
-    if (units)                        fpPayload.units            = Number(units);
-    if (redemption_mode === "instant") {
+    if (amount) fpPayload.amount = Number(amount);
+    if (units)  fpPayload.units  = Number(units);
+
+    const isInstant    = redemption_mode === "instant";
+    const gateway      = isInstant ? instantRedemptionGateway(fpPayload.scheme) : null;
+    const otpInCreate  = isInstant && requiresOtpInCreate(fpPayload.scheme);
+    // UTI/Axis/Nippon require OTP in CREATE — defer FP create until after OTP verification
+    const isDeferred   = otpInCreate;
+
+    if (isInstant) {
       fpPayload.redemption_mode = "instant";
-      fpPayload.gateway         = instantRedemptionGateway(fpPayload.scheme); // rta only for INF209K01RU9, else ondc
+      fpPayload.gateway         = gateway;
+      console.log(`  [2/4] ⚡ INSTANT scheme=${fpPayload.scheme} gateway=${gateway} otpInCreate=${otpInCreate} deferred=${isDeferred}`);
     }
 
-    if (fpPayload.redemption_mode === "instant") {
-      console.log(`  [2/4] ⚡ INSTANT REDEMPTION — FP payload:`, JSON.stringify(fpPayload, null, 2));
-    }
-    console.log(`  [2/4] Creating redemption on FP...`);
-    const fpData = await createFpRedemption(fpPayload);
-    console.log(`  [2/4] ✅ fpRedemptionId=${fpData.id} state=${fpData.state}`);
-
-    /* ---------- STEP 3: SEND CONSENT OTP ---------- */
+    /* ---------- STEP 2.5: CONTACTS + OTP (before FP create for deferred funds) ---------- */
     let phone = mfData?.phone?.number;
     let email = mfData?.email?.email;
     if (!phone || !email) {
@@ -99,45 +102,59 @@ export const createRedemption = async (req, res) => {
       if (!phone) phone = user?.phone;
       if (!email) email = user?.email;
     }
-    if (!phone) {
-      return res.status(400).json({
-        success: false,
-        message: "No phone number found. Cannot send consent OTP.",
-      });
-    }
-    const otp = generateOtp();
+    if (!phone) return res.status(400).json({ success: false, message: "No phone number found. Cannot send consent OTP." });
+    const isd    = mfData?.phone?.isd || "91";
+    const otp    = generateOtp();
     const expiry = otpExpiresAt();
-    console.log(`  [3/4] Sending OTP to ${phone.slice(0, 3)}****${phone.slice(-3)}...`);
-    await sendConsentOtp(phone, otp, email);
-    console.log(`  [3/4] ✅ OTP sent`);
 
-    /* ---------- STEP 4: SAVE TO DB ---------- */
-    console.log(`  [4/4] Saving to DB...`);
+    /* ---------- STEP 3: CREATE FP ORDER (skip if deferred) ---------- */
+    let fpData = null;
+    if (!isDeferred) {
+      // RTA: no consent at create; ONDC standard: mobile+isd at create
+      if (isInstant && gateway !== "rta") {
+        fpPayload.consent = { mobile: phone, isd_code: isd };
+      }
+      console.log(`  [3/4] Creating redemption on FP...`);
+      fpData = await createFpRedemption(fpPayload);
+      console.log(`  [3/4] ✅ fpRedemptionId=${fpData.id} state=${fpData.state}`);
+    } else {
+      console.log(`  [3/4] ⏳ Deferred (OTP-in-create) — skipping FP create until OTP confirmed`);
+    }
+
+    /* ---------- STEP 4: SEND OTP ---------- */
+    console.log(`  [4/4] Sending OTP to ${phone.slice(0, 3)}****${phone.slice(-3)}...`);
+    await sendConsentOtp(phone, otp, email);
+    console.log(`  [4/4] ✅ OTP sent`);
+
+    /* ---------- STEP 5: SAVE TO DB ---------- */
     const record = await MfRedemption.findOneAndUpdate(
-      { fpRedemptionId: fpData.id },
+      isDeferred
+        ? { uniqueId, isin: fpPayload.scheme, folioNumber: fpPayload.folio_number, fpRedemptionId: null, consentGiven: false }
+        : { fpRedemptionId: fpData.id },
       {
         $set: {
           uniqueId,
-          fpRedemptionId:        fpData.id,
-          fpOldId:               fpData.old_id ?? null,
+          fpRedemptionId:        fpData?.id ?? null,
+          fpOldId:               fpData?.old_id ?? null,
           mfInvestmentAccountId: fpInvestmentAccountId,
-          folioNumber:           fpData.folio_number ?? folio_number,
-          isin:                  fpData.scheme ?? isin.toUpperCase().trim(),
+          folioNumber:           fpData?.folio_number ?? folio_number,
+          isin:                  fpData?.scheme ?? fpPayload.scheme,
           amount:                amount ? Number(amount) : null,
           units:                 units  ? Number(units)  : null,
-          redemptionMode:        redemption_mode === "instant" ? "instant" : "normal",
-          gateway:               fpPayload.gateway ?? null,
-          fpState:               fpData.state ?? (redemption_mode === "instant" ? "pending" : "under_review"),
+          redemptionMode:        isInstant ? "instant" : "normal",
+          gateway,
+          fpState:               isDeferred ? "pending_otp" : (fpData?.state ?? (isInstant ? "pending" : "under_review")),
           otpCode:               otp,
           otpExpiresAt:          expiry,
           otpVerified:           false,
           consentGiven:          false,
-          rawResponse:           fpData,
+          rawResponse:           fpData ?? null,
+          ...(isDeferred && { _deferredPayload: { ...fpPayload } }),
         },
       },
       { upsert: true, new: true }
     );
-    console.log(`  [4/4] ✅ redemptionId=${record._id}`);
+    console.log(`  ✅ redemptionId=${record._id} fpState=${record.fpState}`);
 
     return res.status(201).json({
       success: true,
@@ -150,7 +167,7 @@ export const createRedemption = async (req, res) => {
         amount:         record.amount,
         units:          record.units,
         redemptionMode: record.redemptionMode,
-        gateway:        record.gateway,
+        gateway,
         fpState:        record.fpState,
         otpSentTo:      `${phone.slice(0, 3)}****${phone.slice(-3)}`,
         otpExpiresAt:   expiry,
@@ -214,15 +231,54 @@ export const confirmRedemption = async (req, res) => {
       });
     }
 
-    const isd = mfData?.phone?.isd || "91";
-    const consent = { email, isd_code: isd, mobile: phone };
-    // RTA gateway requires the raw OTP in the consent payload; ONDC takes the standard consent.
-    // Older instant records without a gateway were created on RTA.
+    const isd     = mfData?.phone?.isd || "91";
     const gateway = record.gateway ?? (record.redemptionMode === "instant" ? "rta" : null);
-    if (record.redemptionMode === "instant" && gateway === "rta") {
-      consent.otp = otp;
+
+    /* ── Deferred create: UTI/Axis/Nippon — OTP must be in CREATE ── */
+    if (!record.fpRedemptionId && record.fpState === "pending_otp") {
+      console.log(`  [3/4] ⚡ OTP-in-create (deferred) isin=${record.isin} gateway=${gateway}`);
+      const base = record._deferredPayload ?? {
+        mf_investment_account: record.mfInvestmentAccountId,
+        folio_number:          record.folioNumber,
+        scheme:                record.isin,
+        redemption_mode:       "instant",
+        gateway:               gateway ?? "ondc",
+        user_ip:               "127.0.0.1",
+      };
+      if (record.amount) base.amount = record.amount;
+      if (record.units)  base.units  = record.units;
+      const fpPayload = { ...base, consent: { mobile: phone, isd_code: isd, otp } };
+      const fpData = await createFpRedemption(fpPayload);
+      console.log(`  [3/4] ✅ FP created id=${fpData.id} state=${fpData.state}`);
+      await MfRedemption.updateOne({ _id: record._id }, {
+        $set: {
+          fpRedemptionId: fpData.id,
+          fpOldId:        fpData.old_id ?? null,
+          fpState:        fpData.state ?? "pending",
+          otpVerified:    true,
+          consentGiven:   true,
+          consentAt:      new Date(),
+          otpCode:        null,
+          rawResponse:    fpData,
+        },
+      });
+      return res.status(200).json({
+        success: true,
+        message: "Instant redemption confirmed.",
+        data: {
+          redemptionId:   record._id,
+          fpRedemptionId: fpData.id,
+          isin:           record.isin,
+          amount:         record.amount,
+          redemptionMode: record.redemptionMode,
+          fpState:        fpData.state ?? "pending",
+        },
+      });
     }
-    console.log(`  [3/4] Patching consent + confirmed on FP...`);
+
+    /* ── Standard: PATCH existing FP order with consent ── */
+    const consent = redemptionConsent({ gateway, email, isd, phone, otp });
+    console.log(`  [3/4] Patching consent gateway=${gateway} fpId=${record.fpRedemptionId}...`);
     const fpData = await patchFpRedemption({
       id:      record.fpRedemptionId,
       state:   "confirmed",
