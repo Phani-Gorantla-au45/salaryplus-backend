@@ -320,6 +320,7 @@ const fetchInstantSummaries = async (fpStringId, funds, holdingsMap, mobile = nu
           if (mobile) params.mobile = mobile;
           const s = await fetchFpRedemptionSummary(params);
           map[key] = parseFpRedemptionSummary(s, fund.isin, folio.folioNumber);
+          console.log(`[SS-V2] Summary parsed ${key} → max=${map[key].max} min=${map[key].min}`);
         } catch (e) {
           console.warn(`[SS-V2] Summary fallback for ${fund.isin}:${folio.folioNumber} — ${e.message}`);
           map[key] = { max: null, min: null };
